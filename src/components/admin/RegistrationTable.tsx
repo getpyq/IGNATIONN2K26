@@ -9,12 +9,12 @@ import {
   Copy,
   Edit3,
   Filter,
+  Loader2,
   Search,
   Trash2,
   Users,
   X,
 } from 'lucide-react';
-import { ConfirmDialog } from '../common/ConfirmDialog.tsx';
 import { EmptyState } from '../common/EmptyState.tsx';
 import { formatDateTime, formatFoodLabel } from '../../lib/utils.ts';
 import {
@@ -89,9 +89,7 @@ export function RegistrationTable({
   });
   const [editSaving, setEditSaving] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
-  const [deletingTarget, setDeletingTarget] =
-    useState<RegistrationRecord | null>(null);
-  const [deleting, setDeleting] = useState(false);
+  const [deletingIds, setDeletingIds] = useState<Record<string, boolean>>({});
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const handleCopyId = async (regId: string) => {
@@ -153,22 +151,26 @@ export function RegistrationTable({
     }
   };
 
-  const handleConfirmDelete = async () => {
-    if (!deletingTarget || deleting) return;
-    setDeleting(true);
+  const handleOneClickDelete = async (record: RegistrationRecord) => {
+    const deleteKey = record.id || record.pass_number;
+    if (!deleteKey || deletingIds[deleteKey]) return;
+
+    setDeletingIds((prev) => ({ ...prev, [deleteKey]: true }));
     setDeleteError(null);
     try {
-      await onDeleteRecord(deletingTarget.id);
-      setDeletingTarget(null);
+      await onDeleteRecord(deleteKey);
     } catch (err) {
       setDeleteError(
         err instanceof Error
           ? err.message
           : 'Failed to permanently delete registration.'
       );
-      setDeletingTarget(null);
     } finally {
-      setDeleting(false);
+      setDeletingIds((prev) => {
+        const next = { ...prev };
+        delete next[deleteKey];
+        return next;
+      });
     }
   };
 
@@ -437,15 +439,22 @@ export function RegistrationTable({
                         {isSuperAdmin && (
                           <button
                             type="button"
-                            onClick={() => {
-                              setDeleteError(null);
-                              setDeletingTarget(r);
-                            }}
+                            disabled={Boolean(deletingIds[r.id || r.pass_number])}
+                            onClick={() => void handleOneClickDelete(r)}
                             title="Delete registration permanently from Google Sheet"
-                            className="inline-flex items-center gap-1 rounded-lg border border-[#c8221a]/30 bg-white px-2.5 py-1.5 text-xs font-bold text-[#c8221a] hover:border-[#c8221a] hover:bg-[#c8221a] hover:text-white"
+                            className="inline-flex items-center gap-1 rounded-lg border border-[#c8221a]/30 bg-white px-2.5 py-1.5 text-xs font-bold text-[#c8221a] hover:border-[#c8221a] hover:bg-[#c8221a] hover:text-white disabled:opacity-60"
                           >
-                            <Trash2 className="h-3.5 w-3.5" />
-                            <span>Delete</span>
+                            {deletingIds[r.id || r.pass_number] ? (
+                              <>
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                <span>Deleting...</span>
+                              </>
+                            ) : (
+                              <>
+                                <Trash2 className="h-3.5 w-3.5" />
+                                <span>Delete</span>
+                              </>
+                            )}
                           </button>
                         )}
                       </div>
@@ -623,29 +632,6 @@ export function RegistrationTable({
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
-
-      {/* Admin Permanent Delete Confirmation */}
-      {isSuperAdmin && (
-        <ConfirmDialog
-          open={Boolean(deletingTarget)}
-          onOpenChange={(open) => {
-            if (!open && !deleting) {
-              setDeletingTarget(null);
-            }
-          }}
-          title="Delete Registration Permanently?"
-          description={
-            deletingTarget
-              ? `Permanently delete ${deletingTarget.student_name} (${deletingTarget.pass_number})? This removes the row directly from Google Sheets and cannot be undone.`
-              : ''
-          }
-          confirmLabel="Delete Permanently"
-          cancelLabel="Cancel"
-          variant="danger"
-          loading={deleting}
-          onConfirm={() => void handleConfirmDelete()}
-        />
-      )}
     </div>
   );
 }

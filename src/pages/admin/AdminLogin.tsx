@@ -158,7 +158,7 @@ export function AdminLogin() {
                   Apps Script Web App Not Connected
                 </p>
                 <p>
-                  Set <code className="font-mono-tabular font-bold text-[#8e1b1b]">APPS_SCRIPT_URL</code> in your environment to your deployed Google Apps Script Web App URL (<code className="font-mono-tabular">https://script.google.com/macros/s/AKfycbwwW9aoSU12NKVaWKOGfpxLgTLrkg_x3ADjEIRKaZmq-MPNUKWgP9fqYtgzmUFuyLPvTg/exec</code>).
+                  Set <code className="font-mono-tabular font-bold text-[#8e1b1b]">APPS_SCRIPT_URL</code> in your environment to your deployed Google Apps Script Web App URL (<code className="font-mono-tabular">https://script.google.com/macros/s/AKfycbxz4eo_FY1tofEw0_g416gxWDRoVg_uupiexT3AqnSiehjpmDChbSzEtKd6BxEWMaqvhA/exec</code>).
                 </p>
                 <p>
                   Sheet tabs (<strong>Registrations</strong> and{' '}

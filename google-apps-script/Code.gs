@@ -309,6 +309,7 @@ function doPost(e) {
         checkin_time: '',
         checked_in_by: '',
       });
+      SpreadsheetApp.flush();
 
       return jsonOutput({
         ok: true,
@@ -421,6 +422,7 @@ function doPost(e) {
         target.checkin_time = checkinNow;
         target.checked_in_by = checkedBy;
         newlyCheckedIn = true;
+        SpreadsheetApp.flush();
       }
 
       return jsonOutput({
@@ -570,6 +572,7 @@ function doPost(e) {
         'food_preference',
         payload.food_preference
       );
+      SpreadsheetApp.flush();
 
       var refreshed = sheetRowsToObjects(uSheet);
       var updatedObj = null;
@@ -582,12 +585,13 @@ function doPost(e) {
       return jsonOutput({ ok: true, data: updatedObj });
     }
 
-    if (action === 'deleteRegistration') {
+    if (action === 'deleteRegistration' || action === 'deleteStudent') {
       lock.waitLock(15000);
       var dSheet = ensureSheet(SHEET_REGISTRATIONS, REG_HEADERS);
       var dRows = sheetRowsToObjects(dSheet);
-      var dLookup = String(payload.id || payload.pass_number || '').trim();
-      if (!dLookup) {
+      var dIdLookup = String(payload.id || '').trim();
+      var dPassLookup = String(payload.pass_number || payload.id || '').trim().toUpperCase();
+      if (!dIdLookup && !dPassLookup) {
         return jsonOutput({
           ok: false,
           status: 400,
@@ -595,17 +599,24 @@ function doPost(e) {
         });
       }
 
-      var deleteTarget = null;
-      for (var dIdx = 0; dIdx < dRows.length; dIdx++) {
-        var drId = String(dRows[dIdx].id || '').trim();
-        var drPass = String(dRows[dIdx].pass_number || '').trim().toUpperCase();
-        if (drId === dLookup || drPass === dLookup.toUpperCase()) {
-          deleteTarget = dRows[dIdx];
-          break;
+      var deletedCount = 0;
+      var deletedId = '';
+      var deletedPass = '';
+      for (var dIdx = dRows.length - 1; dIdx >= 0; dIdx--) {
+        var rowObj = dRows[dIdx];
+        var drId = String(rowObj.id || '').trim();
+        var drPass = String(rowObj.pass_number || '').trim().toUpperCase();
+        var matchesId = dIdLookup && (drId === dIdLookup || drId.toUpperCase() === dIdLookup.toUpperCase());
+        var matchesPass = dPassLookup && (drPass === dPassLookup || drId.toUpperCase() === dPassLookup);
+        if ((matchesId || matchesPass) && rowObj._rowIndex >= 2) {
+          if (!deletedId) deletedId = drId;
+          if (!deletedPass) deletedPass = String(rowObj.pass_number || '');
+          dSheet.deleteRow(rowObj._rowIndex);
+          deletedCount += 1;
         }
       }
 
-      if (!deleteTarget || deleteTarget._rowIndex < 2) {
+      if (deletedCount === 0) {
         return jsonOutput({
           ok: false,
           status: 404,
@@ -613,16 +624,15 @@ function doPost(e) {
         });
       }
 
-      var deletedId = String(deleteTarget.id || '');
-      var deletedPass = String(deleteTarget.pass_number || '');
-      dSheet.deleteRow(deleteTarget._rowIndex);
+      SpreadsheetApp.flush();
 
       return jsonOutput({
         ok: true,
         data: {
           deleted: true,
-          id: deletedId,
-          pass_number: deletedPass,
+          deleted_count: deletedCount,
+          id: deletedId || dIdLookup,
+          pass_number: deletedPass || dPassLookup,
         },
       });
     }

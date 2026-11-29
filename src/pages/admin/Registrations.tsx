@@ -31,10 +31,15 @@ export function Registrations() {
 
   const hasLoadedOnceRef = useRef(false);
   const pollInFlightRef = useRef(false);
+  const loadSeqRef = useRef(0);
+  const pendingDeletesRef = useRef<Set<string>>(new Set());
 
   const load = useCallback(
     async (silent = false) => {
-      if (silent && pollInFlightRef.current) return;
+      if (silent && (pollInFlightRef.current || pendingDeletesRef.current.size > 0)) {
+        return;
+      }
+      const seq = ++loadSeqRef.current;
       pollInFlightRef.current = true;
       if (!silent && !hasLoadedOnceRef.current) {
         setLoading(true);
@@ -49,8 +54,17 @@ export function Registrations() {
           page,
           pageSize: 15,
         });
+        if (seq !== loadSeqRef.current) return;
         if (res && typeof res === 'object') {
-          const nextItems = Array.isArray(res.items) ? res.items : [];
+          const rawItems = Array.isArray(res.items) ? res.items : [];
+          const nextItems =
+            pendingDeletesRef.current.size > 0
+              ? rawItems.filter(
+                  (r) =>
+                    !pendingDeletesRef.current.has(r.id) &&
+                    !pendingDeletesRef.current.has(r.pass_number)
+                )
+              : rawItems;
           const nextTotal = typeof res.total === 'number' ? res.total : 0;
           const nextTotalPages =
             typeof res.totalPages === 'number' ? res.totalPages : 1;
@@ -120,14 +134,25 @@ export function Registrations() {
   };
 
   const handleDeleteRecord = async (id: string) => {
-    await deleteRegistrationByAdmin(id);
-    const shouldStepBack = items.length <= 1 && page > 1;
-    setItems((prev) => prev.filter((r) => r.id !== id));
-    setTotal((prev) => Math.max(0, prev - 1));
-    if (shouldStepBack) {
-      setPage((prev) => Math.max(1, prev - 1));
-    } else {
-      void load(true);
+    pendingDeletesRef.current.add(id);
+    loadSeqRef.current += 1;
+    try {
+      await deleteRegistrationByAdmin(id);
+      loadSeqRef.current += 1;
+      const shouldStepBack = items.length <= 1 && page > 1;
+      setItems((prev) =>
+        prev.filter((r) => r.id !== id && r.pass_number !== id)
+      );
+      setTotal((prev) => Math.max(0, prev - 1));
+      pendingDeletesRef.current.delete(id);
+      if (shouldStepBack) {
+        setPage((prev) => Math.max(1, prev - 1));
+      } else {
+        void load(true);
+      }
+    } catch (err) {
+      pendingDeletesRef.current.delete(id);
+      throw err;
     }
   };
 

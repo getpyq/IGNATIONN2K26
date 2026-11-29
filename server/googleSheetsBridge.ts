@@ -1,5 +1,5 @@
 export const FINAL_APPS_SCRIPT_URL =
-  'https://script.google.com/macros/s/AKfycbwwW9aoSU12NKVaWKOGfpxLgTLrkg_x3ADjEIRKaZmq-MPNUKWgP9fqYtgzmUFuyLPvTg/exec';
+  'https://script.google.com/macros/s/AKfycbxz4eo_FY1tofEw0_g416gxWDRoVg_uupiexT3AqnSiehjpmDChbSzEtKd6BxEWMaqvhA/exec';
 
 interface AppsScriptEnvelope<T> {
   ok: boolean;

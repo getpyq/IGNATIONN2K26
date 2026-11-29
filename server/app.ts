@@ -479,11 +479,14 @@ function computeOverview(rows: RegistrationRecord[]): AdminOverviewSummary {
 }
 
 const REGISTRATIONS_CACHE_TTL_MS = 850;
+let registrationsEpoch = 0;
 let cachedRegistrations: { data: RegistrationRecord[]; fetchedAt: number } | null = null;
 let inflightRegistrationsFetch: Promise<RegistrationRecord[]> | null = null;
 
 function invalidateRegistrationsCache() {
+  registrationsEpoch += 1;
   cachedRegistrations = null;
+  inflightRegistrationsFetch = null;
 }
 
 async function fetchAllRegistrations(forceRefresh = false): Promise<RegistrationRecord[]> {
@@ -496,21 +499,27 @@ async function fetchAllRegistrations(forceRefresh = false): Promise<Registration
     return cachedRegistrations.data;
   }
 
-  if (inflightRegistrationsFetch) {
+  if (!forceRefresh && inflightRegistrationsFetch) {
     return inflightRegistrationsFetch;
   }
 
-  inflightRegistrationsFetch = callAppsScript<SheetRegistrationRow[]>('listRegistrations')
+  const fetchEpoch = registrationsEpoch;
+  const promise = callAppsScript<SheetRegistrationRow[]>('listRegistrations')
     .then((rows) => {
       const mapped = (rows || []).map((r) => mapRegistrationRow(r, true));
-      cachedRegistrations = { data: mapped, fetchedAt: Date.now() };
+      if (fetchEpoch === registrationsEpoch) {
+        cachedRegistrations = { data: mapped, fetchedAt: Date.now() };
+      }
       return mapped;
     })
     .finally(() => {
-      inflightRegistrationsFetch = null;
+      if (inflightRegistrationsFetch === promise) {
+        inflightRegistrationsFetch = null;
+      }
     });
 
-  return inflightRegistrationsFetch;
+  inflightRegistrationsFetch = promise;
+  return promise;
 }
 
 export function createApp() {
@@ -1063,17 +1072,18 @@ export function createApp() {
       }
 
       try {
+        invalidateRegistrationsCache();
         const deleted = await callAppsScript<{
           deleted: boolean;
           id: string;
           pass_number?: string;
-        }>('deleteRegistration', { id });
+        }>('deleteRegistration', { id, pass_number: id });
         invalidateRegistrationsCache();
         return res.json({
           ok: true,
           deleted: Boolean(deleted?.deleted ?? true),
           id: deleted?.id || id,
-          pass_number: deleted?.pass_number,
+          pass_number: deleted?.pass_number || id,
         });
       } catch (err) {
         if (
@@ -1082,7 +1092,7 @@ export function createApp() {
         ) {
           return res.status(501).json({
             error:
-              'Google Apps Script needs to be redeployed with the latest Code.gs to enable permanent sheet deletion.',
+              'Redeploy Google Apps Script (Deploy → Manage deployments → Edit → New version) with the latest Code.gs so permanent sheet deletion is active on your Web App URL.',
           });
         }
         return handleRouteError(
