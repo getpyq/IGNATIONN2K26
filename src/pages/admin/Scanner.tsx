@@ -18,11 +18,9 @@ import {
   Loader2,
   QrCode,
   Search,
-  Sparkles,
   UserCheck,
   X,
   ZoomIn,
-  ZoomOut,
 } from 'lucide-react';
 import { AdminLayout } from '../../components/admin/AdminLayout.tsx';
 import { EmptyState } from '../../components/common/EmptyState.tsx';
@@ -36,8 +34,7 @@ import {
 import type { RegistrationRecord } from '../../types/database.types.ts';
 
 const SCANNER_ELEMENT_ID = 'ignition-qr-reader';
-const ZOOM_PRESETS = [1, 1.5, 2, 3] as const;
-const AUTO_ZOOM_STEPS = [1, 1.5, 2.2] as const;
+const MAX_SCAN_ZOOM = 5;
 
 type ExtendedMediaCapabilities = MediaTrackCapabilities & {
   zoom?: {
@@ -46,17 +43,6 @@ type ExtendedMediaCapabilities = MediaTrackCapabilities & {
     step?: number;
   };
 };
-
-interface BarcodeDetectorHit {
-  boundingBox?: {
-    width?: number;
-    height?: number;
-  };
-}
-
-interface BarcodeDetectorLike {
-  detect: (source: HTMLVideoElement) => Promise<BarcodeDetectorHit[]>;
-}
 
 function extractCameraErrorMessage(err: unknown): string {
   const raw =
@@ -205,8 +191,6 @@ export function Scanner() {
   const [cameraError, setCameraError] = useState<string | null>(null);
 
   const [zoomLevel, setZoomLevel] = useState(1);
-  const [autoZoomEnabled, setAutoZoomEnabled] = useState(true);
-  const [maxZoomSupported, setMaxZoomSupported] = useState(3);
 
   const [studentQuery, setStudentQuery] = useState('');
   const [checkinFilter, setCheckinFilter] = useState('');
@@ -223,9 +207,6 @@ export function Scanner() {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const videoTrackRef = useRef<MediaStreamTrack | null>(null);
   const hwZoomRangeRef = useRef<{ min: number; max: number } | null>(null);
-  const zoomLevelRef = useRef(1);
-  zoomLevelRef.current = zoomLevel;
-  const lastDecodedAtRef = useRef<number>(Date.now());
   const toastTimerRef = useRef<number | null>(null);
 
   const allStudentsRef = useRef<RegistrationRecord[]>(allStudents);
@@ -344,26 +325,31 @@ export function Scanner() {
           typeof caps.zoom.max === 'number' &&
           caps.zoom.max > caps.zoom.min
         ) {
-          const cappedMax = Math.min(4, Math.max(caps.zoom.max, 1.5));
-          hwZoomRangeRef.current = { min: caps.zoom.min, max: cappedMax };
-          setMaxZoomSupported(Number(cappedMax.toFixed(1)));
+          hwZoomRangeRef.current = {
+            min: caps.zoom.min,
+            max: caps.zoom.max,
+          };
         }
       }
     }
 
-    const hwRange = hwZoomRangeRef.current;
-    const minZ = hwRange ? hwRange.min : 1;
-    const maxZ = hwRange ? hwRange.max : 3;
-    const clamped = Number(
-      Math.min(maxZ, Math.max(minZ, requestedZoom)).toFixed(2)
+    const clampedTarget = Number(
+      Math.min(MAX_SCAN_ZOOM, Math.max(1, requestedZoom)).toFixed(1)
     );
-    setZoomLevel(clamped);
+    setZoomLevel(clampedTarget);
 
+    const hwRange = hwZoomRangeRef.current;
+    let hwAppliedZoom = 1;
     let appliedHardware = false;
+
     if (videoTrackRef.current && hwRange) {
+      hwAppliedZoom = Math.min(
+        hwRange.max,
+        Math.max(hwRange.min, clampedTarget)
+      );
       try {
         await videoTrackRef.current.applyConstraints({
-          advanced: [{ zoom: clamped } as MediaTrackConstraintSet],
+          advanced: [{ zoom: hwAppliedZoom } as MediaTrackConstraintSet],
         });
         appliedHardware = true;
       } catch {
@@ -372,7 +358,14 @@ export function Scanner() {
     }
 
     if (videoEl) {
-      videoEl.style.transform = appliedHardware ? '' : `scale(${clamped})`;
+      if (appliedHardware && hwAppliedZoom > 0) {
+        const extraScale = clampedTarget / hwAppliedZoom;
+        videoEl.style.transform =
+          extraScale > 1.02 ? `scale(${extraScale.toFixed(3)})` : '';
+      } else {
+        videoEl.style.transform =
+          clampedTarget > 1 ? `scale(${clampedTarget})` : '';
+      }
     }
   }, []);
 
@@ -383,7 +376,6 @@ export function Scanner() {
     hwZoomRangeRef.current = null;
     setCameraActive(false);
     setZoomLevel(1);
-    setMaxZoomSupported(3);
     if (!instance) return;
     try {
       await instance.stop();
@@ -606,16 +598,6 @@ export function Scanner() {
         return;
       }
       recentScansRef.current.set(code, now);
-      lastDecodedAtRef.current = now;
-
-      // Reset zoom smoothly back to 1x after a successful scan if Auto Zoom is enabled
-      if (autoZoomEnabled && zoomLevelRef.current > 1.05) {
-        window.setTimeout(() => {
-          if (Date.now() - lastDecodedAtRef.current >= 850) {
-            void applyCameraZoom(1);
-          }
-        }, 900);
-      }
 
       const lookup = parseClientScanLookup(code);
       const localMatch = allStudentsRef.current.find((s) => {
@@ -686,73 +668,8 @@ export function Scanner() {
           });
         });
     },
-    [
-      applyCameraZoom,
-      applyCheckInResult,
-      autoZoomEnabled,
-      playErrorFeedback,
-      showContainerToast,
-    ]
+    [applyCheckInResult, playErrorFeedback, showContainerToast]
   );
-
-  // Smart Auto Zoom while camera is active
-  useEffect(() => {
-    if (!cameraActive || !autoZoomEnabled) return;
-
-    let detector: BarcodeDetectorLike | null = null;
-    try {
-      const BD = (
-        window as unknown as {
-          BarcodeDetector?: new (opts?: { formats?: string[] }) => BarcodeDetectorLike;
-        }
-      ).BarcodeDetector;
-      if (BD) {
-        detector = new BD({ formats: ['qr_code'] });
-      }
-    } catch {
-      detector = null;
-    }
-
-    let stepIdx = 0;
-    const timer = window.setInterval(() => {
-      const elapsedSinceScan = Date.now() - lastDecodedAtRef.current;
-      if (elapsedSinceScan < 1400) return;
-
-      const videoEl = document.querySelector(
-        `#${SCANNER_ELEMENT_ID} video`
-      ) as HTMLVideoElement | null;
-
-      if (detector && videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
-        void detector
-          .detect(videoEl)
-          .then((hits) => {
-            if (!hits || hits.length === 0) {
-              if (elapsedSinceScan > 2200) {
-                stepIdx = (stepIdx + 1) % AUTO_ZOOM_STEPS.length;
-                void applyCameraZoom(AUTO_ZOOM_STEPS[stepIdx]);
-              }
-              return;
-            }
-            const boxWidth = hits[0]?.boundingBox?.width ?? 0;
-            const ratio = boxWidth / videoEl.videoWidth;
-            if (ratio > 0 && ratio < 0.24 && zoomLevelRef.current < 2.2) {
-              void applyCameraZoom(zoomLevelRef.current + 0.5);
-            }
-          })
-          .catch(() => {
-            if (elapsedSinceScan > 2200) {
-              stepIdx = (stepIdx + 1) % AUTO_ZOOM_STEPS.length;
-              void applyCameraZoom(AUTO_ZOOM_STEPS[stepIdx]);
-            }
-          });
-      } else if (elapsedSinceScan > 2200) {
-        stepIdx = (stepIdx + 1) % AUTO_ZOOM_STEPS.length;
-        void applyCameraZoom(AUTO_ZOOM_STEPS[stepIdx]);
-      }
-    }, 1500);
-
-    return () => window.clearInterval(timer);
-  }, [applyCameraZoom, autoZoomEnabled, cameraActive]);
 
   const startCamera = useCallback(async () => {
     unlockAudio();
@@ -888,7 +805,6 @@ export function Scanner() {
         throw lastErr || new Error('Unable to start any available camera.');
       }
 
-      lastDecodedAtRef.current = Date.now();
       setCameraActive(true);
       window.setTimeout(() => {
         void applyCameraZoom(1);
@@ -901,27 +817,11 @@ export function Scanner() {
     }
   }, [applyCameraZoom, handleScannedString, stopCamera, unlockAudio]);
 
-  const handleManualZoomSelect = (targetZoom: number) => {
+  const handleCycleZoom = () => {
     unlockAudio();
-    setAutoZoomEnabled(false);
-    void applyCameraZoom(targetZoom);
-  };
-
-  const handleStepZoom = (delta: number) => {
-    unlockAudio();
-    setAutoZoomEnabled(false);
-    void applyCameraZoom(zoomLevel + delta);
-  };
-
-  const handleToggleAutoZoom = () => {
-    unlockAudio();
-    setAutoZoomEnabled((prev) => {
-      const next = !prev;
-      if (next) {
-        lastDecodedAtRef.current = Date.now();
-      }
-      return next;
-    });
+    const nextZoom =
+      zoomLevel >= MAX_SCAN_ZOOM ? 1 : Number((zoomLevel + 0.5).toFixed(1));
+    void applyCameraZoom(nextZoom);
   };
 
   const handleManualCheckIn = async (student: RegistrationRecord) => {
@@ -1089,83 +989,32 @@ export function Scanner() {
                 )}
 
                 {cameraActive && (
-                  <div className="absolute right-2.5 bottom-2.5 left-2.5 z-20 space-y-2">
-                    {/* Zoom Controls Bar */}
-                    <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-xl border-2 border-[#1b1b1b] bg-[#1b1b1b]/85 px-2.5 py-1.5 backdrop-blur-xs">
-                      <button
-                        type="button"
-                        onClick={handleToggleAutoZoom}
-                        className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-extrabold tracking-wider uppercase transition-colors ${
-                          autoZoomEnabled
-                            ? 'border-[#ffe066] bg-[#e0a526] text-[#1b1b1b]'
-                            : 'border-[#fff4e2]/30 bg-transparent text-[#fff4e2] hover:bg-[#fff4e2]/10'
-                        }`}
-                      >
-                        <Sparkles className="h-3 w-3" />
-                        <span>Auto</span>
-                      </button>
+                  <div className="absolute right-2.5 bottom-2.5 left-2.5 z-20 flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 rounded-lg border border-[#1b1b1b] bg-[#3e9b47]/95 px-2.5 py-1.5 text-[11px] font-extrabold text-white whitespace-nowrap shrink-0">
+                      <span className="h-2 w-2 rounded-full bg-[#ffe066]" />
+                      <span>Live</span>
+                    </span>
 
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => handleStepZoom(-0.5)}
-                          disabled={zoomLevel <= 1}
-                          aria-label="Zoom out"
-                          className="rounded-lg border border-[#fff4e2]/25 bg-[#fffaf0]/10 p-1 text-[#fff4e2] hover:bg-[#fffaf0]/20 disabled:opacity-40"
-                        >
-                          <ZoomOut className="h-3.5 w-3.5" />
-                        </button>
-
-                        {ZOOM_PRESETS.filter((z) => z <= maxZoomSupported + 0.05).map(
-                          (preset) => {
-                            const active = Math.abs(zoomLevel - preset) < 0.2;
-                            return (
-                              <button
-                                key={preset}
-                                type="button"
-                                onClick={() => handleManualZoomSelect(preset)}
-                                className={`rounded-lg px-2 py-1 font-mono-tabular text-[11px] font-extrabold transition-colors ${
-                                  active
-                                    ? 'bg-[#ffe066] text-[#1b1b1b]'
-                                    : 'bg-[#fffaf0]/10 text-[#fff4e2] hover:bg-[#fffaf0]/20'
-                                }`}
-                              >
-                                {preset}×
-                              </button>
-                            );
-                          }
-                        )}
-
-                        <button
-                          type="button"
-                          onClick={() => handleStepZoom(0.5)}
-                          disabled={zoomLevel >= maxZoomSupported}
-                          aria-label="Zoom in"
-                          className="rounded-lg border border-[#fff4e2]/25 bg-[#fffaf0]/10 p-1 text-[#fff4e2] hover:bg-[#fffaf0]/20 disabled:opacity-40"
-                        >
-                          <ZoomIn className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Live Status + Stop Camera */}
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-1.5 rounded-lg border border-[#1b1b1b] bg-[#3e9b47]/95 px-2.5 py-1 text-[11px] font-extrabold text-white">
-                        <span className="h-2 w-2 rounded-full bg-[#ffe066]" />
-                        <span>
-                          Live · {zoomLevel.toFixed(1).replace(/\.0$/, '')}×
-                        </span>
+                    <button
+                      type="button"
+                      onClick={handleCycleZoom}
+                      title="Tap to zoom +0.5x (up to 5x)"
+                      className="btn-craft-turmeric inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 font-mono-tabular text-[11px] font-extrabold text-[#1b1b1b] whitespace-nowrap shrink-0"
+                    >
+                      <ZoomIn className="h-3.5 w-3.5" />
+                      <span>
+                        {zoomLevel.toFixed(1).replace(/\.0$/, '')}×
                       </span>
+                    </button>
 
-                      <button
-                        type="button"
-                        onClick={() => void stopCamera()}
-                        className="btn-craft-secondary inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-bold text-[#c8221a]"
-                      >
-                        <CameraOff className="h-3.5 w-3.5" />
-                        <span>Stop Camera</span>
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void stopCamera()}
+                      className="btn-craft-secondary inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-bold text-[#c8221a] whitespace-nowrap shrink-0"
+                    >
+                      <CameraOff className="h-3.5 w-3.5" />
+                      <span>Stop Camera</span>
+                    </button>
                   </div>
                 )}
               </div>
