@@ -7,7 +7,7 @@ import type {
 } from '../../types/database.types.ts';
 
 const DEFAULT_FRESHERS_POSTER =
-  '/assets/aistudio/IGNITION_2K26_a867dbe6.jpeg';
+  '/assets/aistudio/WhatsApp_Image_2026-11-29_at_7.15.52_PM_c3933534.jpeg';
 
 export function PosterPreview({
   settings,

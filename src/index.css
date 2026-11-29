@@ -215,3 +215,27 @@
     animation: none !important;
   }
 }
+
+#ignition-qr-reader {
+  position: relative !important;
+  width: 100% !important;
+  height: 100% !important;
+  overflow: hidden !important;
+}
+
+#ignition-qr-reader > video {
+  width: 100% !important;
+  height: 100% !important;
+  object-fit: cover !important;
+  display: block !important;
+  transition: transform 220ms cubic-bezier(0.16, 1, 0.3, 1);
+  transform-origin: center center;
+}
+
+#ignition-qr-reader > img {
+  display: none !important;
+}
+
+#ignition-qr-reader #qr-shaded-region {
+  pointer-events: none !important;
+}

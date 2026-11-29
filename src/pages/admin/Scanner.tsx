@@ -18,7 +18,11 @@ import {
   Loader2,
   QrCode,
   Search,
+  Sparkles,
   UserCheck,
+  X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import { AdminLayout } from '../../components/admin/AdminLayout.tsx';
 import { EmptyState } from '../../components/common/EmptyState.tsx';
@@ -32,6 +36,27 @@ import {
 import type { RegistrationRecord } from '../../types/database.types.ts';
 
 const SCANNER_ELEMENT_ID = 'ignition-qr-reader';
+const ZOOM_PRESETS = [1, 1.5, 2, 3] as const;
+const AUTO_ZOOM_STEPS = [1, 1.5, 2.2] as const;
+
+type ExtendedMediaCapabilities = MediaTrackCapabilities & {
+  zoom?: {
+    min: number;
+    max: number;
+    step?: number;
+  };
+};
+
+interface BarcodeDetectorHit {
+  boundingBox?: {
+    width?: number;
+    height?: number;
+  };
+}
+
+interface BarcodeDetectorLike {
+  detect: (source: HTMLVideoElement) => Promise<BarcodeDetectorHit[]>;
+}
 
 function extractCameraErrorMessage(err: unknown): string {
   const raw =
@@ -137,11 +162,28 @@ function parseClientScanLookup(rawInput: string): {
     return { pass_number: passMatch[0].toUpperCase() };
   }
 
-  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(tokenCandidate)) {
+  if (
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      tokenCandidate
+    )
+  ) {
     return { id: tokenCandidate };
   }
 
   return {};
+}
+
+function triggerHaptic(pattern: number | number[]) {
+  try {
+    if (
+      typeof navigator !== 'undefined' &&
+      typeof navigator.vibrate === 'function'
+    ) {
+      navigator.vibrate(pattern);
+    }
+  } catch {
+    // ignore unsupported vibration APIs
+  }
 }
 
 export function Scanner() {
@@ -162,11 +204,16 @@ export function Scanner() {
   const [cameraStarting, setCameraStarting] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
 
+  const [zoomLevel, setZoomLevel] = useState(1);
+  const [autoZoomEnabled, setAutoZoomEnabled] = useState(true);
+  const [maxZoomSupported, setMaxZoomSupported] = useState(3);
+
   const [studentQuery, setStudentQuery] = useState('');
   const [checkinFilter, setCheckinFilter] = useState('');
 
   const [processingId, setProcessingId] = useState<string | null>(null);
-  const [scanBanner, setScanBanner] = useState<{
+  const [scanToast, setScanToast] = useState<{
+    id: number;
     type: 'success' | 'info' | 'error';
     message: string;
     detail?: string;
@@ -174,6 +221,13 @@ export function Scanner() {
 
   const scannerRef = useRef<Html5Qrcode | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const videoTrackRef = useRef<MediaStreamTrack | null>(null);
+  const hwZoomRangeRef = useRef<{ min: number; max: number } | null>(null);
+  const zoomLevelRef = useRef(1);
+  zoomLevelRef.current = zoomLevel;
+  const lastDecodedAtRef = useRef<number>(Date.now());
+  const toastTimerRef = useRef<number | null>(null);
+
   const allStudentsRef = useRef<RegistrationRecord[]>(allStudents);
   allStudentsRef.current = allStudents;
 
@@ -186,6 +240,32 @@ export function Scanner() {
       .toFixed(1)
       .replace(/\.0$/, '');
   }, [checkedInCount, totalCount]);
+
+  const showContainerToast = useCallback(
+    (toast: {
+      type: 'success' | 'info' | 'error';
+      message: string;
+      detail?: string;
+    }) => {
+      if (toastTimerRef.current) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      const nextId = Date.now();
+      setScanToast({ id: nextId, ...toast });
+      toastTimerRef.current = window.setTimeout(() => {
+        setScanToast((prev) => (prev?.id === nextId ? null : prev));
+      }, 3600);
+    },
+    []
+  );
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
 
   const loadCheckInList = useCallback(async (silent = false) => {
     if (silent && pollInFlightRef.current) return;
@@ -217,7 +297,7 @@ export function Scanner() {
       setTotalCount((prev) => (prev === nextTotalCount ? prev : nextTotalCount));
     } catch (err) {
       if (!silent && !getCachedCheckInList()) {
-        setScanBanner({
+        showContainerToast({
           type: 'error',
           message:
             err instanceof Error
@@ -229,7 +309,7 @@ export function Scanner() {
       pollInFlightRef.current = false;
       if (!silent) setListLoading(false);
     }
-  }, []);
+  }, [showContainerToast]);
 
   useEffect(() => {
     void loadCheckInList(Boolean(getCachedCheckInList()));
@@ -244,10 +324,66 @@ export function Scanner() {
     return () => window.clearInterval(intervalId);
   }, [loadCheckInList]);
 
+  const applyCameraZoom = useCallback(async (requestedZoom: number) => {
+    const videoEl = document.querySelector(
+      `#${SCANNER_ELEMENT_ID} video`
+    ) as HTMLVideoElement | null;
+
+    if (!videoTrackRef.current && videoEl?.srcObject) {
+      const stream = videoEl.srcObject as MediaStream;
+      const track = stream.getVideoTracks?.()[0] ?? null;
+      if (track) {
+        videoTrackRef.current = track;
+        const caps =
+          typeof track.getCapabilities === 'function'
+            ? (track.getCapabilities() as ExtendedMediaCapabilities)
+            : null;
+        if (
+          caps?.zoom &&
+          typeof caps.zoom.min === 'number' &&
+          typeof caps.zoom.max === 'number' &&
+          caps.zoom.max > caps.zoom.min
+        ) {
+          const cappedMax = Math.min(4, Math.max(caps.zoom.max, 1.5));
+          hwZoomRangeRef.current = { min: caps.zoom.min, max: cappedMax };
+          setMaxZoomSupported(Number(cappedMax.toFixed(1)));
+        }
+      }
+    }
+
+    const hwRange = hwZoomRangeRef.current;
+    const minZ = hwRange ? hwRange.min : 1;
+    const maxZ = hwRange ? hwRange.max : 3;
+    const clamped = Number(
+      Math.min(maxZ, Math.max(minZ, requestedZoom)).toFixed(2)
+    );
+    setZoomLevel(clamped);
+
+    let appliedHardware = false;
+    if (videoTrackRef.current && hwRange) {
+      try {
+        await videoTrackRef.current.applyConstraints({
+          advanced: [{ zoom: clamped } as MediaTrackConstraintSet],
+        });
+        appliedHardware = true;
+      } catch {
+        appliedHardware = false;
+      }
+    }
+
+    if (videoEl) {
+      videoEl.style.transform = appliedHardware ? '' : `scale(${clamped})`;
+    }
+  }, []);
+
   const stopCamera = useCallback(async () => {
     const instance = scannerRef.current;
     scannerRef.current = null;
+    videoTrackRef.current = null;
+    hwZoomRangeRef.current = null;
     setCameraActive(false);
+    setZoomLevel(1);
+    setMaxZoomSupported(3);
     if (!instance) return;
     try {
       await instance.stop();
@@ -285,13 +421,13 @@ export function Scanner() {
     }
   }, []);
 
-  const playScanBeep = useCallback(() => {
+  const getAudioCtx = useCallback((): AudioContext | null => {
     try {
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext })
           .webkitAudioContext;
-      if (!AudioCtx) return;
+      if (!AudioCtx) return null;
       if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
         audioCtxRef.current = new AudioCtx();
       }
@@ -299,31 +435,120 @@ export function Scanner() {
       if (ctx.state === 'suspended') {
         void ctx.resume();
       }
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(880, ctx.currentTime);
-      osc.frequency.exponentialRampToValueAtTime(1240, ctx.currentTime + 0.1);
-      gain.gain.setValueAtTime(0.14, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.16);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start();
-      osc.stop(ctx.currentTime + 0.17);
+      return ctx;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  // Sound 1: Bright ascending double-chime + crisp vibration for NEW "Event Joined"
+  const playEventJoinedFeedback = useCallback(() => {
+    triggerHaptic([90, 50, 140]);
+    const ctx = getAudioCtx();
+    if (!ctx) return;
+    try {
+      const now = ctx.currentTime;
+
+      const osc1 = ctx.createOscillator();
+      const gain1 = ctx.createGain();
+      osc1.type = 'sine';
+      osc1.frequency.setValueAtTime(987.77, now); // B5
+      gain1.gain.setValueAtTime(0.001, now);
+      gain1.gain.exponentialRampToValueAtTime(0.24, now + 0.015);
+      gain1.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+      osc1.connect(gain1);
+      gain1.connect(ctx.destination);
+      osc1.start(now);
+      osc1.stop(now + 0.11);
+
+      const osc2 = ctx.createOscillator();
+      const gain2 = ctx.createGain();
+      osc2.type = 'sine';
+      osc2.frequency.setValueAtTime(1318.51, now + 0.1); // E6
+      gain2.gain.setValueAtTime(0.001, now + 0.1);
+      gain2.gain.exponentialRampToValueAtTime(0.28, now + 0.115);
+      gain2.gain.exponentialRampToValueAtTime(0.001, now + 0.27);
+      osc2.connect(gain2);
+      gain2.connect(ctx.destination);
+      osc2.start(now + 0.1);
+      osc2.stop(now + 0.28);
     } catch {
       // ignore audio errors
     }
-  }, []);
+  }, [getAudioCtx]);
+
+  // Sound 2: Distinct double alert tone + long double-buzz for "Already Event Joined"
+  const playAlreadyJoinedFeedback = useCallback(() => {
+    triggerHaptic([190, 75, 190]);
+    const ctx = getAudioCtx();
+    if (!ctx) return;
+    try {
+      const now = ctx.currentTime;
+
+      const osc1 = ctx.createOscillator();
+      const gain1 = ctx.createGain();
+      osc1.type = 'triangle';
+      osc1.frequency.setValueAtTime(480, now);
+      gain1.gain.setValueAtTime(0.001, now);
+      gain1.gain.exponentialRampToValueAtTime(0.24, now + 0.012);
+      gain1.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+      osc1.connect(gain1);
+      gain1.connect(ctx.destination);
+      osc1.start(now);
+      osc1.stop(now + 0.12);
+
+      const osc2 = ctx.createOscillator();
+      const gain2 = ctx.createGain();
+      osc2.type = 'triangle';
+      osc2.frequency.setValueAtTime(340, now + 0.15);
+      gain2.gain.setValueAtTime(0.001, now + 0.15);
+      gain2.gain.exponentialRampToValueAtTime(0.26, now + 0.165);
+      gain2.gain.exponentialRampToValueAtTime(0.001, now + 0.32);
+      osc2.connect(gain2);
+      gain2.connect(ctx.destination);
+      osc2.start(now + 0.15);
+      osc2.stop(now + 0.33);
+    } catch {
+      // ignore audio errors
+    }
+  }, [getAudioCtx]);
+
+  // Sound 3: Error buzz + single long vibration
+  const playErrorFeedback = useCallback(() => {
+    triggerHaptic(260);
+    const ctx = getAudioCtx();
+    if (!ctx) return;
+    try {
+      const now = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(220, now);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.exponentialRampToValueAtTime(0.16, now + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.24);
+    } catch {
+      // ignore audio errors
+    }
+  }, [getAudioCtx]);
 
   const applyCheckInResult = useCallback(
     (
       record: RegistrationRecord,
       newlyCheckedIn: boolean,
       alreadyCheckedIn: boolean,
-      silentBeep = false
+      playFeedback = true
     ) => {
-      if (!silentBeep) {
-        playScanBeep();
+      if (playFeedback) {
+        if (newlyCheckedIn) {
+          playEventJoinedFeedback();
+        } else if (alreadyCheckedIn) {
+          playAlreadyJoinedFeedback();
+        }
       }
 
       setAllStudents((prev) =>
@@ -344,26 +569,30 @@ export function Scanner() {
       )} · ${record.selected_talents.join(', ')}`;
 
       if (newlyCheckedIn) {
-        setScanBanner({
+        showContainerToast({
           type: 'success',
-          message: `${record.student_name} checked in — Events Joined!`,
+          message: `${record.student_name} — Events Joined!`,
           detail: detailText,
         });
       } else if (alreadyCheckedIn) {
-        setScanBanner({
+        showContainerToast({
           type: 'info',
-          message: `${record.student_name} is already marked Events Joined`,
+          message: `${record.student_name} — Already Event Joined`,
           detail: detailText,
         });
       } else {
-        setScanBanner({
+        showContainerToast({
           type: 'info',
-          message: `Found registration for ${record.student_name}`,
+          message: `Found ${record.student_name}`,
           detail: detailText,
         });
       }
     },
-    [playScanBeep]
+    [
+      playAlreadyJoinedFeedback,
+      playEventJoinedFeedback,
+      showContainerToast,
+    ]
   );
 
   const handleScannedString = useCallback(
@@ -377,19 +606,29 @@ export function Scanner() {
         return;
       }
       recentScansRef.current.set(code, now);
+      lastDecodedAtRef.current = now;
 
-      // 1) Play scan sound IMMEDIATELY when QR code is decoded
-      playScanBeep();
+      // Reset zoom smoothly back to 1x after a successful scan if Auto Zoom is enabled
+      if (autoZoomEnabled && zoomLevelRef.current > 1.05) {
+        window.setTimeout(() => {
+          if (Date.now() - lastDecodedAtRef.current >= 850) {
+            void applyCameraZoom(1);
+          }
+        }, 900);
+      }
 
-      // 2) Optimistic local match so check-in feedback is instant
       const lookup = parseClientScanLookup(code);
       const localMatch = allStudentsRef.current.find((s) => {
-        if (lookup.pass_number && s.pass_number.toUpperCase() === lookup.pass_number) {
+        if (
+          lookup.pass_number &&
+          s.pass_number.toUpperCase() === lookup.pass_number
+        ) {
           return true;
         }
         if (
           lookup.id &&
-          (s.id === lookup.id || s.pass_number.toUpperCase() === lookup.id.toUpperCase())
+          (s.id === lookup.id ||
+            s.pass_number.toUpperCase() === lookup.id.toUpperCase())
         ) {
           return true;
         }
@@ -407,27 +646,27 @@ export function Scanner() {
             };
         applyCheckInResult(optimisticRecord, !wasCheckedIn, wasCheckedIn, true);
       } else {
-        setScanBanner({
+        showContainerToast({
           type: 'info',
-          message: 'Pass scanned — syncing check-in in background...',
+          message: 'Pass scanned — verifying status...',
         });
       }
 
-      // 3) Perform actual backend check-in in background without blocking scanner
       void scanCheckInCode(code, true)
         .then((res) => {
-          if (res?.record) {
-            applyCheckInResult(
-              res.record,
-              Boolean(res.newly_checked_in),
-              Boolean(res.already_checked_in),
-              true
-            );
-          }
+          if (!res?.record) return;
+          const serverStatusDiffers =
+            !localMatch ||
+            Boolean(localMatch.checked_in) !== Boolean(res.already_checked_in);
+          applyCheckInResult(
+            res.record,
+            Boolean(res.newly_checked_in),
+            Boolean(res.already_checked_in),
+            serverStatusDiffers
+          );
         })
         .catch((err) => {
           if (localMatch && !localMatch.checked_in) {
-            // Revert optimistic state if server rejected the scan
             setAllStudents((prev) =>
               prev.map((item) => (item.id === localMatch.id ? localMatch : item))
             );
@@ -437,7 +676,8 @@ export function Scanner() {
               return next;
             });
           }
-          setScanBanner({
+          playErrorFeedback();
+          showContainerToast({
             type: 'error',
             message:
               err instanceof Error
@@ -446,8 +686,73 @@ export function Scanner() {
           });
         });
     },
-    [applyCheckInResult, playScanBeep]
+    [
+      applyCameraZoom,
+      applyCheckInResult,
+      autoZoomEnabled,
+      playErrorFeedback,
+      showContainerToast,
+    ]
   );
+
+  // Smart Auto Zoom while camera is active
+  useEffect(() => {
+    if (!cameraActive || !autoZoomEnabled) return;
+
+    let detector: BarcodeDetectorLike | null = null;
+    try {
+      const BD = (
+        window as unknown as {
+          BarcodeDetector?: new (opts?: { formats?: string[] }) => BarcodeDetectorLike;
+        }
+      ).BarcodeDetector;
+      if (BD) {
+        detector = new BD({ formats: ['qr_code'] });
+      }
+    } catch {
+      detector = null;
+    }
+
+    let stepIdx = 0;
+    const timer = window.setInterval(() => {
+      const elapsedSinceScan = Date.now() - lastDecodedAtRef.current;
+      if (elapsedSinceScan < 1400) return;
+
+      const videoEl = document.querySelector(
+        `#${SCANNER_ELEMENT_ID} video`
+      ) as HTMLVideoElement | null;
+
+      if (detector && videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
+        void detector
+          .detect(videoEl)
+          .then((hits) => {
+            if (!hits || hits.length === 0) {
+              if (elapsedSinceScan > 2200) {
+                stepIdx = (stepIdx + 1) % AUTO_ZOOM_STEPS.length;
+                void applyCameraZoom(AUTO_ZOOM_STEPS[stepIdx]);
+              }
+              return;
+            }
+            const boxWidth = hits[0]?.boundingBox?.width ?? 0;
+            const ratio = boxWidth / videoEl.videoWidth;
+            if (ratio > 0 && ratio < 0.24 && zoomLevelRef.current < 2.2) {
+              void applyCameraZoom(zoomLevelRef.current + 0.5);
+            }
+          })
+          .catch(() => {
+            if (elapsedSinceScan > 2200) {
+              stepIdx = (stepIdx + 1) % AUTO_ZOOM_STEPS.length;
+              void applyCameraZoom(AUTO_ZOOM_STEPS[stepIdx]);
+            }
+          });
+      } else if (elapsedSinceScan > 2200) {
+        stepIdx = (stepIdx + 1) % AUTO_ZOOM_STEPS.length;
+        void applyCameraZoom(AUTO_ZOOM_STEPS[stepIdx]);
+      }
+    }, 1500);
+
+    return () => window.clearInterval(timer);
+  }, [applyCameraZoom, autoZoomEnabled, cameraActive]);
 
   const startCamera = useCallback(async () => {
     unlockAudio();
@@ -478,14 +783,28 @@ export function Scanner() {
 
       const squareQrBox = (viewfinderWidth: number, viewfinderHeight: number) => {
         const edge = Math.max(
-          200,
+          180,
           Math.floor(Math.min(viewfinderWidth, viewfinderHeight) * 0.72)
         );
         return { width: edge, height: edge };
       };
 
+      const squareHdConfig = {
+        fps: 20,
+        aspectRatio: 1.0,
+        disableFlip: false,
+        qrbox: squareQrBox,
+        videoConstraints: {
+          facingMode: { ideal: 'environment' },
+          aspectRatio: { ideal: 1 },
+          width: { ideal: 1080 },
+          height: { ideal: 1080 },
+        },
+      };
+
       const hdConfig = {
         fps: 20,
+        aspectRatio: 1.0,
         disableFlip: false,
         qrbox: squareQrBox,
         videoConstraints: {
@@ -503,8 +822,9 @@ export function Scanner() {
 
       const attempts: Array<{
         target: string | { facingMode: string };
-        config: typeof hdConfig | typeof fallbackConfig;
+        config: typeof squareHdConfig | typeof hdConfig | typeof fallbackConfig;
       }> = [
+        { target: { facingMode: 'environment' }, config: squareHdConfig },
         { target: { facingMode: 'environment' }, config: hdConfig },
         { target: { facingMode: 'environment' }, config: fallbackConfig },
         { target: { facingMode: 'user' }, config: fallbackConfig },
@@ -568,14 +888,41 @@ export function Scanner() {
         throw lastErr || new Error('Unable to start any available camera.');
       }
 
+      lastDecodedAtRef.current = Date.now();
       setCameraActive(true);
+      window.setTimeout(() => {
+        void applyCameraZoom(1);
+      }, 150);
     } catch (err) {
       await stopCamera();
       setCameraError(extractCameraErrorMessage(err));
     } finally {
       setCameraStarting(false);
     }
-  }, [handleScannedString, stopCamera, unlockAudio]);
+  }, [applyCameraZoom, handleScannedString, stopCamera, unlockAudio]);
+
+  const handleManualZoomSelect = (targetZoom: number) => {
+    unlockAudio();
+    setAutoZoomEnabled(false);
+    void applyCameraZoom(targetZoom);
+  };
+
+  const handleStepZoom = (delta: number) => {
+    unlockAudio();
+    setAutoZoomEnabled(false);
+    void applyCameraZoom(zoomLevel + delta);
+  };
+
+  const handleToggleAutoZoom = () => {
+    unlockAudio();
+    setAutoZoomEnabled((prev) => {
+      const next = !prev;
+      if (next) {
+        lastDecodedAtRef.current = Date.now();
+      }
+      return next;
+    });
+  };
 
   const handleManualCheckIn = async (student: RegistrationRecord) => {
     unlockAudio();
@@ -585,10 +932,12 @@ export function Scanner() {
       applyCheckInResult(
         res.record,
         res.newly_checked_in,
-        res.already_checked_in
+        res.already_checked_in,
+        true
       );
     } catch (err) {
-      setScanBanner({
+      playErrorFeedback();
+      showContainerToast({
         type: 'error',
         message:
           err instanceof Error
@@ -658,45 +1007,58 @@ export function Scanner() {
           </div>
         </div>
 
-        {/* Instant Scan Result Feedback */}
-        {scanBanner && (
-          <div
-            role="status"
-            className={`flex items-start gap-3 rounded-xl border-2 px-4 py-3 text-sm font-bold shadow-[3px_3px_0_0_#1b1b1b] ${
-              scanBanner.type === 'success'
-                ? 'border-[#1b1b1b] bg-[#3e9b47] text-white'
-                : scanBanner.type === 'error'
-                  ? 'border-[#1b1b1b] bg-[#c8221a] text-white'
-                  : 'border-[#1b1b1b] bg-[#ffe066] text-[#1b1b1b]'
-            }`}
-          >
-            {scanBanner.type === 'error' ? (
-              <AlertCircle className="mt-0.5 h-5 w-5 shrink-0" />
-            ) : (
-              <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0" />
-            )}
-            <div className="min-w-0">
-              <p>{scanBanner.message}</p>
-              {scanBanner.detail && (
-                <p className="mt-0.5 text-xs font-semibold opacity-95">
-                  {scanBanner.detail}
-                </p>
-              )}
-            </div>
-          </div>
-        )}
-
         {/* Main 2-Column Check-In Workspace */}
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-          {/* Left: Embedded Camera QR Scanner */}
+          {/* Left: Embedded 1:1 Camera QR Scanner */}
           <div className="lg:col-span-6">
-            <div className="rounded-2xl border-2 border-[#1b1b1b] bg-[#fffaf0] p-4 shadow-[4px_4px_0_0_#1b1b1b] sm:p-5">
-              {/* Single QR Scan Viewport */}
-              <div className="relative min-h-[290px] overflow-hidden rounded-xl border-2 border-[#1b1b1b] bg-[#1b1b1b]">
-                <div id={SCANNER_ELEMENT_ID} className="w-full" />
+            <div className="mx-auto w-full max-w-[480px] rounded-2xl border-2 border-[#1b1b1b] bg-[#fffaf0] p-3.5 shadow-[4px_4px_0_0_#1b1b1b] sm:p-5 lg:max-w-none">
+              {/* Strict 1:1 Square Viewport (both stopped and live scanning) */}
+              <div className="relative aspect-square w-full overflow-hidden rounded-xl border-2 border-[#1b1b1b] bg-[#1b1b1b]">
+                <div id={SCANNER_ELEMENT_ID} className="h-full w-full" />
+
+                {/* Floating Toast Inside Scanner Container */}
+                {scanToast && (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className={`pointer-events-auto absolute top-2.5 right-2.5 left-2.5 z-30 flex items-start justify-between gap-2 rounded-xl border-2 border-[#1b1b1b] px-3 py-2.5 text-xs font-bold shadow-[3px_3px_0_0_#1b1b1b] backdrop-blur-xs transition-all ${
+                      scanToast.type === 'success'
+                        ? 'bg-[#3e9b47]/95 text-white'
+                        : scanToast.type === 'error'
+                          ? 'bg-[#c8221a]/95 text-white'
+                          : 'bg-[#ffe066]/95 text-[#1b1b1b]'
+                    }`}
+                  >
+                    <div className="flex min-w-0 items-start gap-2">
+                      {scanToast.type === 'error' ? (
+                        <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                      ) : (
+                        <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+                      )}
+                      <div className="min-w-0">
+                        <p className="truncate font-heading text-xs font-extrabold sm:text-sm">
+                          {scanToast.message}
+                        </p>
+                        {scanToast.detail && (
+                          <p className="mt-0.5 truncate text-[11px] font-semibold opacity-95">
+                            {scanToast.detail}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setScanToast(null)}
+                      aria-label="Dismiss scan notification"
+                      className="rounded p-0.5 opacity-80 hover:opacity-100 shrink-0"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
 
                 {!cameraActive && (
-                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-[#1b1b1b]/95 p-6 text-center">
+                  <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-4 bg-[#1b1b1b]/95 p-6 text-center">
                     <div className="flex h-14 w-14 items-center justify-center rounded-2xl border-2 border-[#e0a526] bg-[#5a0f14] text-[#ffe066]">
                       <QrCode className="h-7 w-7" />
                     </div>
@@ -727,20 +1089,83 @@ export function Scanner() {
                 )}
 
                 {cameraActive && (
-                  <div className="absolute right-3 bottom-3 left-3 z-10 flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5 rounded-lg border border-[#1b1b1b] bg-[#3e9b47]/95 px-2.5 py-1 text-[11px] font-extrabold text-white">
-                      <span className="h-2 w-2 rounded-full bg-[#ffe066]" />
-                      <span>Scanning Live</span>
-                    </span>
+                  <div className="absolute right-2.5 bottom-2.5 left-2.5 z-20 space-y-2">
+                    {/* Zoom Controls Bar */}
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-xl border-2 border-[#1b1b1b] bg-[#1b1b1b]/85 px-2.5 py-1.5 backdrop-blur-xs">
+                      <button
+                        type="button"
+                        onClick={handleToggleAutoZoom}
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-extrabold tracking-wider uppercase transition-colors ${
+                          autoZoomEnabled
+                            ? 'border-[#ffe066] bg-[#e0a526] text-[#1b1b1b]'
+                            : 'border-[#fff4e2]/30 bg-transparent text-[#fff4e2] hover:bg-[#fff4e2]/10'
+                        }`}
+                      >
+                        <Sparkles className="h-3 w-3" />
+                        <span>Auto</span>
+                      </button>
 
-                    <button
-                      type="button"
-                      onClick={() => void stopCamera()}
-                      className="btn-craft-secondary inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-bold text-[#c8221a]"
-                    >
-                      <CameraOff className="h-3.5 w-3.5" />
-                      <span>Stop Camera</span>
-                    </button>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => handleStepZoom(-0.5)}
+                          disabled={zoomLevel <= 1}
+                          aria-label="Zoom out"
+                          className="rounded-lg border border-[#fff4e2]/25 bg-[#fffaf0]/10 p-1 text-[#fff4e2] hover:bg-[#fffaf0]/20 disabled:opacity-40"
+                        >
+                          <ZoomOut className="h-3.5 w-3.5" />
+                        </button>
+
+                        {ZOOM_PRESETS.filter((z) => z <= maxZoomSupported + 0.05).map(
+                          (preset) => {
+                            const active = Math.abs(zoomLevel - preset) < 0.2;
+                            return (
+                              <button
+                                key={preset}
+                                type="button"
+                                onClick={() => handleManualZoomSelect(preset)}
+                                className={`rounded-lg px-2 py-1 font-mono-tabular text-[11px] font-extrabold transition-colors ${
+                                  active
+                                    ? 'bg-[#ffe066] text-[#1b1b1b]'
+                                    : 'bg-[#fffaf0]/10 text-[#fff4e2] hover:bg-[#fffaf0]/20'
+                                }`}
+                              >
+                                {preset}×
+                              </button>
+                            );
+                          }
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => handleStepZoom(0.5)}
+                          disabled={zoomLevel >= maxZoomSupported}
+                          aria-label="Zoom in"
+                          className="rounded-lg border border-[#fff4e2]/25 bg-[#fffaf0]/10 p-1 text-[#fff4e2] hover:bg-[#fffaf0]/20 disabled:opacity-40"
+                        >
+                          <ZoomIn className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Live Status + Stop Camera */}
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 rounded-lg border border-[#1b1b1b] bg-[#3e9b47]/95 px-2.5 py-1 text-[11px] font-extrabold text-white">
+                        <span className="h-2 w-2 rounded-full bg-[#ffe066]" />
+                        <span>
+                          Live · {zoomLevel.toFixed(1).replace(/\.0$/, '')}×
+                        </span>
+                      </span>
+
+                      <button
+                        type="button"
+                        onClick={() => void stopCamera()}
+                        className="btn-craft-secondary inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-bold text-[#c8221a]"
+                      >
+                        <CameraOff className="h-3.5 w-3.5" />
+                        <span>Stop Camera</span>
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
